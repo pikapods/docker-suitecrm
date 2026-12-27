@@ -346,7 +346,8 @@ def test_db_reconcile_on_restart(stack):
     assert r.returncode == 0, "munge did not land"
 
     _sh("docker", "restart", sc)
-    port = _host_port(sc, "8080")
+    # Docker assigns a new host port on restart.
+    port = stack["port"] = _host_port(sc, "8080")
     _wait_http_200(f"http://127.0.0.1:{port}{LOGIN_URL_PATH}", READY_DEADLINE_S)
 
     # After restart: site_url should be back to APP_URL, installer_locked still true.
