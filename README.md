@@ -104,6 +104,18 @@ On first boot the bootstrap script:
 4. Verifies that `installer_locked => true` was written into `/data/config.php`
    and removes `config_si.php`.
 
+Every boot replaces `/data/runtime-data` with the image's copy: SuiteCRM's
+`data/` directory is core code, so it has to match the image version.
+
+When the SuiteCRM version differs from the one recorded in
+`/data/.suitecrm-version`, the bootstrap also clears the generated caches (field
+definitions, templates, language files, concatenated JS) and adds tables and
+columns the new version expects. Existing columns and indexes are never altered;
+tables with such differences are listed in the log. After an upgrade, run
+**Admin → Repair → Quick Repair and Rebuild** and review the SQL it proposes. If
+the schema step fails, the container still starts, logs a warning, and retries on
+the next boot.
+
 On every subsequent boot the bootstrap reconciles the live env values for
 `site_url`, `db_host_name`, `db_port`, `db_user_name`, `db_password`, and
 `db_name` into `/data/config.php`. It also merges the host parsed from `APP_URL`
@@ -136,7 +148,7 @@ The image symlinks these paths into `/data` at build time:
 | `custom/`                | `/data/custom`              |
 | `upload/`                | `/data/upload`              |
 | `cache/`                 | `/data/cache`               |
-| `data/` (runtime files)  | `/data/runtime-data`        |
+| `data/` (core code)      | `/data/runtime-data` (replaced on every boot) |
 
 ### What does NOT persist — Module Loader caveat
 
@@ -208,6 +220,9 @@ IMAGE=suitecrm:test pytest -v tests/ -m "not runtime"
 # Full smoke (boots a real MySQL + container, ~3 minutes).
 IMAGE=suitecrm:test pytest -v tests/test_runtime.py -m runtime
 ```
+
+The upgrade test installs a published 7.15.1 image first (override with
+`UPGRADE_FROM_IMAGE`) and is skipped if `IMAGE` is the same SuiteCRM version.
 
 ## License
 

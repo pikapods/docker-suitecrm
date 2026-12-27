@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import re
@@ -5,6 +6,7 @@ import secrets
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -12,6 +14,10 @@ import pytest
 pytestmark = pytest.mark.runtime
 
 IMAGE = os.environ["IMAGE"]
+# Must predate SuiteCRM 7.15.3, which dropped display_case_attachments() and
+# added inbound_email.primary_folder.
+UPGRADE_FROM_IMAGE = os.environ.get(
+    "UPGRADE_FROM_IMAGE", "ghcr.io/pikapods/docker-suitecrm:7.15.1-r13")
 READY_DEADLINE_S = 300
 HEALTHY_DEADLINE_S = 90
 
@@ -383,11 +389,11 @@ def test_bootstrap_fails_on_missing_env():
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
 
-@pytest.fixture
-def stack_persisted():
-    """Bring up MySQL + SuiteCRM with a *named* volume bound at /data, then
-    yield handles for a second-boot test. The session `stack` fixture uses
-    an anonymous volume tied to the original container — it can't be reused
+@contextlib.contextmanager
+def _recreated_stack(initial_image, before_recreate=None):
+    """Boot `initial_image` against a *named* /data volume, then replace it with
+    IMAGE on the same volume + DB and yield handles. The session `stack` fixture
+    uses an anonymous volume tied to the original container — it can't be reused
     for a rm + recreate scenario."""
     suffix = secrets.token_hex(4)
     net = f"sc-net-p-{suffix}"
@@ -413,7 +419,7 @@ def stack_persisted():
         created_containers.append(db)
         _wait_mysql_ready(db)
 
-        def _run_app(name):
+        def _run_app(name, image):
             _sh(
                 "docker", "run", "-d", "--name", name, "--network", net,
                 "--mount", f"type=volume,source={vol},target=/data",
@@ -427,7 +433,7 @@ def stack_persisted():
                 "-e", "ADMIN_PASS=changeme",
                 "-e", "SITE_NAME=SmokeTestPersist",
                 "-p", ":8080",
-                IMAGE,
+                image,
             )
             created_containers.append(name)
             port = _host_port(name, "8080")
@@ -439,12 +445,14 @@ def stack_persisted():
                 raise
             return port
 
-        port_initial = _run_app(sc_initial)
+        _run_app(sc_initial, initial_image)
+        if before_recreate:
+            before_recreate(sc_initial)
         # Tear down only the app container; volume + DB persist.
         subprocess.run(["docker", "rm", "-f", sc_initial], capture_output=True)
         created_containers.remove(sc_initial)
 
-        port_recreated = _run_app(sc_recreated)
+        port_recreated = _run_app(sc_recreated, IMAGE)
 
         yield {
             "sc": sc_recreated,
@@ -458,6 +466,12 @@ def stack_persisted():
             subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         subprocess.run(["docker", "volume", "rm", vol], capture_output=True)
         subprocess.run(["docker", "network", "rm", net], capture_output=True)
+
+
+@pytest.fixture
+def stack_persisted():
+    with _recreated_stack(IMAGE) as handles:
+        yield handles
 
 
 def test_data_persists_across_container_recreate(stack_persisted):
@@ -488,13 +502,87 @@ def test_data_persists_across_container_recreate(stack_persisted):
     )
 
 
+def _suitecrm_version(image):
+    r = _sh("docker", "run", "--rm", "--entrypoint=", image,
+            "cat", "/var/www/html/suitecrm_version.php")
+    return re.search(r"suitecrm_version\s*=\s*'([^']+)'", r.stdout).group(1)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def _login(port):
+    base = f"http://127.0.0.1:{port}/index.php"
+    # Redirects target APP_URL, whose port isn't the mapped one.
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(), _NoRedirect)
+    opener.open(f"{base}?module=Users&action=Login", timeout=60).close()
+    form = urllib.parse.urlencode({
+        "module": "Users", "action": "Authenticate",
+        "user_name": "admin", "username_password": "changeme",
+    }).encode()
+    try:
+        opener.open(base, form, timeout=60).close()
+    except urllib.error.HTTPError as e:
+        assert e.code == 302, f"login returned {e.code}"
+    return opener
+
+
+def test_upgrade_from_older_release():
+    """A /data volume installed by an older release must work on IMAGE: core
+    code under runtime-data, generated caches and DB columns all have to follow
+    the image version, while non-regenerable cache content survives."""
+    version = _suitecrm_version(IMAGE)
+    if version == _suitecrm_version(UPGRADE_FROM_IMAGE):
+        pytest.skip(f"IMAGE and UPGRADE_FROM_IMAGE are both SuiteCRM {version}")
+
+    cached_vardefs = "/data/cache/modules/Cases/Casevardefs.php"
+    kept = "/data/cache/images/keep.png"
+
+    def before(sc):
+        # Guards against the test passing because nothing was stale.
+        assert _exec(sc, "grep", "-q", "display_case_attachments",
+                     cached_vardefs).returncode == 0
+        assert _exec(sc, "touch", kept, "/data/runtime-data/Dropped.php").returncode == 0
+
+    with _recreated_stack(UPGRADE_FROM_IMAGE, before) as s:
+        sc = s["sc"]
+        r = _exec(sc, "diff", "-r", "/usr/local/share/suitecrm-skel/data",
+                  "/data/runtime-data")
+        assert r.returncode == 0, f"runtime-data differs from image: {r.stdout}"
+        assert _exec(sc, "test", "-f", kept).returncode == 0
+        assert _exec(sc, "cat", "/data/.suitecrm-version").stdout.strip() == version
+
+        r = _exec(s["db"], "mysql", "-usuitecrm", "-psuitepass", "suitecrm",
+                  "-e", "SELECT primary_folder FROM inbound_email")
+        assert r.returncode == 0, f"missing column not added: {r.stderr}"
+
+        opener = _login(s["port"])
+        for module in ("Cases", "Accounts", "InboundEmail"):
+            url = f"http://127.0.0.1:{s['port']}/index.php?module={module}&action=index"
+            try:
+                with opener.open(url, timeout=60) as resp:
+                    body = resp.read().decode(errors="replace")
+            except urllib.error.HTTPError as e:
+                pytest.fail(f"{module} list returned {e.code} after upgrade")
+            assert 'name="username_password"' not in body, "not logged in"
+
+        _sh("docker", "restart", sc)
+        port = _host_port(sc, "8080")
+        _wait_http_200(f"http://127.0.0.1:{port}{LOGIN_URL_PATH}", READY_DEADLINE_S)
+        logs = _sh("docker", "logs", sc, check=False)
+        assert (logs.stdout + logs.stderr).count("SuiteCRM version changed") == 1
+
+
 @pytest.fixture
 def stack_bindmount(tmp_path):
     """Boot MySQL + SuiteCRM with a HOST BIND MOUNT at /data.
 
     Bind mounts are not seeded by the container runtime (unlike named or
     anonymous volumes, which the other fixtures use), so the bootstrap must
-    self-seed /data/runtime-data and /data/custom from the baked skeleton at
+    populate /data/runtime-data and /data/custom from the baked skeleton at
     /usr/local/share/suitecrm-skel. This fixture is the only path in the
     suite that exercises that branch — bind mounts are the typical pod-host
     deployment shape, so coverage matters.
@@ -569,11 +657,11 @@ def stack_bindmount(tmp_path):
 def test_bindmount_first_boot_seeds_and_idempotent_on_restart(stack_bindmount):
     """End-to-end coverage of the bind-mount path that broke at pikapod:
 
-      (a) First boot: bootstrap MUST log seeding /data/runtime-data and
+      (a) First boot: bootstrap MUST log refreshing /data/runtime-data and
           seeding /data/custom (the skeleton-copy step), HTTP 200, marker
           files SuiteCRM needs at runtime present in the bind-mounted dir.
-      (b) Restart: seed steps MUST short-circuit (marker files present →
-          guards skip the cp), install MUST skip (installer_locked → true
+      (b) Restart: runtime-data is core code and MUST refresh again; custom is
+          user data and MUST NOT be re-seeded; install MUST skip (installer_locked → true
           persists), HTTP still 200.
 
     Combined into one test because each bind-mount fixture instance costs
@@ -588,8 +676,8 @@ def test_bindmount_first_boot_seeds_and_idempotent_on_restart(stack_bindmount):
 
     logs1 = _sh("docker", "logs", sc, check=False)
     combined1 = logs1.stdout + logs1.stderr
-    assert "seeding /data/runtime-data" in combined1, (
-        "first-boot bootstrap did not seed runtime-data — bind mount would "
+    assert "refreshing /data/runtime-data" in combined1, (
+        "first-boot bootstrap did not populate runtime-data — bind mount would "
         "be missing data/SugarBean.php and install.php would 500. "
         f"logs head: {combined1[:600]!r}"
     )
@@ -622,16 +710,14 @@ def test_bindmount_first_boot_seeds_and_idempotent_on_restart(stack_bindmount):
     logs2 = _sh("docker", "logs", sc, check=False)
     combined2 = logs2.stdout + logs2.stderr
 
-    # Seed lines from the first boot still sit in the log buffer (docker
-    # restart preserves the stream); the idempotency claim is that the seed
-    # step ran EXACTLY ONCE — i.e. it did not fire on the second boot.
-    assert combined2.count("seeding /data/runtime-data") == 1, (
-        "runtime-data seed ran more than once across restart — the marker-"
-        "file guard isn't catching the second boot, which would silently "
-        "overwrite user data on every restart."
+    # First-boot lines still sit in the log buffer (docker restart preserves
+    # the stream), so counts cover both boots.
+    assert combined2.count("refreshing /data/runtime-data") == 2, (
+        "runtime-data was not refreshed on restart — core code would go stale"
     )
     assert combined2.count("seeding /data/custom") == 1, (
-        "custom seed ran more than once across restart — see above."
+        "custom seed ran more than once across restart — the marker guard "
+        "isn't catching the second boot, which would overwrite user data."
     )
     assert "skipping silent install" in combined2, (
         "second boot did not log skip-install; installer may have re-run "

@@ -73,8 +73,8 @@ RUN curl -fsSL -o /tmp/suitecrm.zip \
 # modules/ and themes/ is intentionally NOT persisted — Studio customisations
 # under custom/ are the supported customisation path. See README.
 #
-# /data/runtime-data avoids the /data <-> data/ name collision: SuiteCRM's
-# `data/` holds runtime caches & template files, while the volume root is /data.
+# /data/runtime-data avoids the /data <-> data/ name collision. SuiteCRM's
+# `data/` is core code; the bootstrap refreshes it from the skeleton every boot.
 RUN mkdir -p /data /data/runtime-data /data/custom \
         /usr/local/share/suitecrm-skel \
     && cp -a /var/www/html/data   /usr/local/share/suitecrm-skel/data \
