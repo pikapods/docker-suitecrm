@@ -153,8 +153,31 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        db: ["mysql:8", "mariadb:11"]
     steps:
       - uses: actions/checkout@v6
+
+      - uses: imjasonh/setup-crane@v0.4
+
+      # Oldest supported release plus the newest published one before this build.
+      - name: Resolve releases to upgrade from
+        env:
+          SC_VER: ${{ needs.build.outputs.suitecrm_version }}
+          OLDEST: 7.15.1-r13
+        run: |
+          set -euo pipefail
+          REPO="${REGISTRY}/${IMAGE_NAME}"
+          previous=$( { crane ls "${REPO}" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$'; echo "${SC_VER}"; } \
+            | sort -Vu | awk -v v="${SC_VER}" '$0 == v { exit } { p = $0 } END { print p }')
+          images="${REPO}:${OLDEST}"
+          if [ -n "${previous}" ] && [ "${previous}" != "${OLDEST%-*}" ]; then
+            images="${images} ${REPO}:${previous}"
+          fi
+          echo "UPGRADE_FROM_IMAGES=${images}" >>"$GITHUB_ENV"
+          echo "upgrading from: ${images}"
 
       - name: Download image artifact
         uses: actions/download-artifact@v8
@@ -175,6 +198,7 @@ jobs:
       - name: Image + runtime tests
         env:
           IMAGE: suitecrm:test
+          DB_IMAGE: ${{ matrix.db }}
         run: pytest -v tests/ --junitxml=report.xml
 
       - name: Dump suitecrm container logs on failure
@@ -189,7 +213,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: pytest-report
+          name: pytest-report-${{ strategy.job-index }}
           path: report.xml
           retention-days: 7
 

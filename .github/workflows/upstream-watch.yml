@@ -12,8 +12,8 @@ env:
   # Pinned upstream series (major.minor). Auto-rebuilds only fire for patch
   # bumps within this line, e.g. 7.15.1 -> 7.15.2. A newer upstream minor
   # fails this workflow on purpose (see "Fail on new upstream minor series"):
-  # the image has no DB upgrade path, so changing series is a deliberate
-  # manual decision. Bump this after validating the upgrade; use
+  # migrations across series are only as good as upstream's upgrade package,
+  # so changing series is a deliberate manual decision. Bump this after validating the upgrade; use
   # workflow_dispatch on build.yml for one-off out-of-series builds.
   SERIES: "7.15"
 
@@ -184,8 +184,8 @@ jobs:
             -f php_version='${{ env.PHP_VERSION }}' \
             -f base_digest='${{ steps.drift.outputs.base_digest }}'
 
-      # A newer upstream minor is a decision, not an automation input: the image
-      # has no DB upgrade path, so we surface it as a workflow failure (which is
+      # A newer upstream minor is a decision, not an automation input: migrating
+      # pods across series needs testing first, so we surface it as a workflow failure (which is
       # already monitored) rather than silently pinning forever.
       #
       # Deliberately last, and deliberately not an early exit in the check step:

@@ -72,7 +72,9 @@ class TestImageFilesystem:
         ("/var/www/html/custom",              "/data/custom"),
         ("/var/www/html/upload",              "/data/upload"),
         ("/var/www/html/cache",               "/data/cache"),
-        ("/var/www/html/data",                "/data/runtime-data"),
+        ("/var/www/html/public",              "/data/public"),
+        ("/var/www/html/Api/V8/OAuth2/private.key", "/data/oauth2/private.key"),
+        ("/var/www/html/Api/V8/OAuth2/public.key",  "/data/oauth2/public.key"),
     ])
     def test_data_symlinks(self, link, target):
         r = _run("readlink", link)
@@ -85,7 +87,7 @@ class TestImageFilesystem:
         assert r.stdout.strip() == "www-data:www-data"
 
     @pytest.mark.parametrize("binary", [
-        "php", "nginx", "mysqladmin", "curl", "unzip",
+        "php", "nginx", "mariadb-dump", "curl", "unzip",
     ])
     def test_runtime_binaries_present(self, binary):
         r = _run("which", binary)
@@ -140,18 +142,37 @@ class TestImageFilesystem:
         "/var/www/html/install.php",
         "/var/www/html/cron.php",
         "/var/www/html/include/utils.php",
+        "/var/www/html/data/SugarBean.php",
     ])
     def test_suitecrm_app_present(self, path):
         r = _run("test", "-f", path)
         assert r.returncode == 0, f"{path} missing"
 
+    def test_core_data_dir_not_a_symlink(self):
+        r = _run("test", "-L", "/var/www/html/data")
+        assert r.returncode != 0, "data/ is core code and must come from the image"
+
+    def test_upgrade_package_accepts_same_series(self):
+        """A pod of the image's own series must find a bundled package."""
+        r = _run("sh", "-c",
+                 "v=$(sed -n \"s/^.suitecrm_version *= *'\\([^']*\\)'.*/\\1/p\" "
+                 "/var/www/html/suitecrm_version.php); "
+                 "php /usr/local/share/suitecrm-bootstrap/find-upgrade-package.php \"$v\" \"$v\"")
+        assert r.returncode == 0, r.stderr
+        r = _run("test", "-f", f"{r.stdout.strip()}/scripts/post_install.php")
+        assert r.returncode == 0, "package has no post_install.php"
+
+    def test_upgrade_package_refuses_old_series(self):
+        r = _run("php", "/usr/local/share/suitecrm-bootstrap/find-upgrade-package.php",
+                 "7.10.0", "7.15.3")
+        assert r.returncode == 1, f"accepted an unsupported jump: {r.stdout!r}"
+
 
 class TestImageSkeleton:
-    """The image ships a read-only skeleton of the upstream `data/` and
-    `custom/` trees at /usr/local/share/suitecrm-skel/. Bootstrap copies from
-    here on first boot when /data is a bind mount (no runtime volume seeding,
-    so /data/runtime-data and /data/custom would otherwise be empty and
-    install.php would fail with 'Failed opening required data/SugarBean.php').
+    """The image ships a read-only skeleton of the upstream `custom/` tree at
+    /usr/local/share/suitecrm-skel/. Bootstrap copies from here on first boot
+    when /data is a bind mount (no runtime volume seeding, so /data/custom
+    would otherwise be empty).
 
     Guards against silent regressions: if someone removes the skeleton from
     the Dockerfile without also removing the bootstrap seed step, the bind-
@@ -159,9 +180,6 @@ class TestImageSkeleton:
     """
 
     @pytest.mark.parametrize("path,flag", [
-        ("/usr/local/share/suitecrm-skel/data/SugarBean.php",   "-f"),
-        ("/usr/local/share/suitecrm-skel/data/BeanFactory.php", "-f"),
-        ("/usr/local/share/suitecrm-skel/data/Relationships",   "-d"),
         ("/usr/local/share/suitecrm-skel/custom/Extension",     "-d"),
         ("/usr/local/share/suitecrm-skel/custom/index.html",    "-f"),
     ])
