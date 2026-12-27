@@ -38,6 +38,26 @@ def _exec(container, *args, check=False):
     )
 
 
+def _query(db, sql, database="suitecrm"):
+    return _exec(db, "mysql", "-uroot", "-ptest", "-N", "-B", database,
+                 "-e", sql, check=True).stdout.strip()
+
+
+def _logs(container):
+    r = _sh("docker", "logs", container, check=False)
+    return r.stdout + r.stderr
+
+
+def _wait_exited(container, deadline_s=120):
+    end = time.time() + deadline_s
+    while time.time() < end:
+        r = _sh("docker", "inspect", "--format", "{{.State.Status}}", container)
+        if r.stdout.strip() == "exited":
+            return
+        time.sleep(1)
+    pytest.fail(f"{container} still running after {deadline_s}s\n{_logs(container)}")
+
+
 def _wait_mysql_ready(container, deadline_s=60):
     end = time.time() + deadline_s
     while time.time() < end:
@@ -387,6 +407,23 @@ def test_bootstrap_fails_on_missing_env():
         )
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+
+def test_refuses_install_over_populated_db(stack):
+    """An empty /data must never reinstall over an existing database."""
+    name = f"sc-guard-{secrets.token_hex(4)}"
+    before = _query(stack["db"], "SELECT id, date_entered FROM users")
+    _sh("docker", "run", "-d", "--name", name, "--network", stack["net"],
+        "-e", "APP_URL=http://localhost:8080", "-e", f"DB_HOST={stack['db']}",
+        "-e", "DB_NAME=suitecrm", "-e", "DB_USER=suitecrm",
+        "-e", "DB_PASS=suitepass", "-e", "ADMIN_USER=admin",
+        "-e", "ADMIN_PASS=changeme", IMAGE)
+    try:
+        _wait_exited(name)
+        assert "Refusing to silent-install" in _logs(name)
+        assert _query(stack["db"], "SELECT id, date_entered FROM users") == before
+    finally:
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)
 
 
 @contextlib.contextmanager

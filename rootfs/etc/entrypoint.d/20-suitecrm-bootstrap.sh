@@ -6,6 +6,7 @@ set -eu
 APP_DIR=/var/www/html
 DATA_DIR=/data
 CONFIG_PHP=${DATA_DIR}/config.php
+LIB_DIR=/usr/local/share/suitecrm-bootstrap
 
 log() { printf '[suitecrm-bootstrap] %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -44,6 +45,8 @@ case "$DB_PORT" in
         die "DB_PORT must be numeric, got '${DB_PORT}'"
         ;;
 esac
+export DB_HOST DB_PORT DB_NAME DB_USER DB_PASS
+db() { php "${LIB_DIR}/db.php" "$@"; }
 SITE_NAME=${SITE_NAME:-SuiteCRM}
 
 # ---------------------------------------------------------------------------
@@ -79,12 +82,9 @@ fi
 # ---------------------------------------------------------------------------
 log "waiting for mysql at ${DB_HOST}:${DB_PORT} (30s deadline)"
 deadline=$(( $(date +%s) + 30 ))
-while :; do
-    if mysqladmin ping -h "$DB_HOST" -P "$DB_PORT" --silent >/dev/null 2>&1; then
-        break
-    fi
+while ! db_error=$(db ping 2>&1); do
     if [ "$(date +%s)" -ge "$deadline" ]; then
-        die "mysql at $DB_HOST:$DB_PORT not reachable within 30s"
+        die "mysql at $DB_HOST:$DB_PORT not reachable within 30s: ${db_error}"
     fi
     sleep 1
 done
@@ -104,22 +104,12 @@ fi
 # that the DB itself is empty. Guard against operators pointing a fresh
 # /data at a populated DB belonging to a different deployment.
 if [ "$needs_install" -eq 1 ]; then
-    existing_users_table=$(mysql -h "$DB_HOST" -P "$DB_PORT" \
-        -u "$DB_USER" --password="$DB_PASS" "$DB_NAME" \
-        -N -B -e \
-        "SELECT COUNT(*) FROM information_schema.tables \
-         WHERE table_schema='$DB_NAME' AND table_name='users'" 2>/dev/null \
-        || echo 0)
-    if [ "$existing_users_table" -gt 0 ]; then
-        user_count=$(mysql -h "$DB_HOST" -P "$DB_PORT" \
-            -u "$DB_USER" --password="$DB_PASS" "$DB_NAME" \
-            -N -B -e "SELECT COUNT(*) FROM users" 2>/dev/null || echo 0)
-        if [ "$user_count" -gt 0 ]; then
-            die "DB '$DB_NAME' already has a populated 'users' table but \
+    user_count=$(db count-users) || die "could not check whether DB '$DB_NAME' is empty"
+    if [ "$user_count" -gt 0 ]; then
+        die "DB '$DB_NAME' already has a populated 'users' table but \
 this container's /data has no installer_locked marker. Refusing to \
 silent-install — it would drop your tables. Restore the matching /data \
 volume, or wipe the DB intentionally before retrying."
-        fi
     fi
 fi
 
